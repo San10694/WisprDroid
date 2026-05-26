@@ -8,6 +8,8 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radii, spacing, typography } from '@/theme/tokens';
 
@@ -16,6 +18,7 @@ export function TestFieldScreen(): React.ReactElement {
   const [chat, setChat] = useState('');
   const [email, setEmail] = useState('');
   const [pwd, setPwd] = useState('');
+  const insets = useSafeAreaInsets();
 
   return (
     <KeyboardAvoidingView
@@ -23,16 +26,30 @@ export function TestFieldScreen(): React.ReactElement {
       style={{ flex: 1, backgroundColor: colors.background }}
     >
       <ScrollView
-        contentContainerStyle={styles.container}
+        contentContainerStyle={[
+          styles.container,
+          { paddingBottom: insets.bottom + spacing.xl },
+        ]}
         keyboardShouldPersistTaps="handled"
       >
-        <Text style={styles.title}>Test the keyboard</Text>
+        <View style={styles.titleRow}>
+          <Ionicons
+            name="mic-circle-outline"
+            size={26}
+            color={colors.accent}
+            style={styles.titleIcon}
+          />
+          <Text style={styles.title}>Test the keyboard</Text>
+        </View>
         <Text style={styles.subtitle}>
           Tap a field and switch to WisprDroid (use the keyboard switcher in the
           status bar). Then tap the mic.
         </Text>
 
-        <Field label="Multi-line note (capitalizes sentences)">
+        <Field
+          label="Multi-line note"
+          hint="Capitalizes sentences automatically."
+        >
           <TextInput
             multiline
             placeholder="Speak here…"
@@ -44,7 +61,10 @@ export function TestFieldScreen(): React.ReactElement {
           />
         </Field>
 
-        <Field label="Chat-style field (enter acts as Send)">
+        <Field
+          label="Chat-style field"
+          hint="The enter key advertises as Send."
+        >
           <TextInput
             placeholder="Message…"
             placeholderTextColor={colors.mutedText}
@@ -55,7 +75,7 @@ export function TestFieldScreen(): React.ReactElement {
           />
         </Field>
 
-        <Field label="Email (no auto punctuation)">
+        <Field label="Email" hint="No auto punctuation.">
           <TextInput
             placeholder="someone@example.com"
             placeholderTextColor={colors.mutedText}
@@ -67,9 +87,12 @@ export function TestFieldScreen(): React.ReactElement {
           />
         </Field>
 
-        <Field label="Password field (mic should be disabled)">
+        <Field
+          label="Password field"
+          hint="The mic should be disabled — type, don't speak, secrets."
+        >
           <TextInput
-            placeholder="Type, don't speak, your password"
+            placeholder="Type your password"
             placeholderTextColor={colors.mutedText}
             style={styles.input}
             secureTextEntry
@@ -84,14 +107,17 @@ export function TestFieldScreen(): React.ReactElement {
 
 function Field({
   label,
+  hint,
   children,
 }: {
   label: string;
+  hint?: string;
   children: React.ReactNode;
 }): React.ReactElement {
   return (
     <View style={{ marginBottom: spacing.lg }}>
       <Text style={styles.label}>{label}</Text>
+      {hint ? <Text style={styles.hint}>{hint}</Text> : null}
       {children}
     </View>
   );
@@ -102,7 +128,15 @@ const styles = StyleSheet.create({
     padding: spacing.lg,
     paddingTop: spacing.xl,
   },
-  title: { ...typography.h1, color: colors.text, marginBottom: spacing.xs },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: spacing.xs,
+  },
+  titleIcon: {
+    marginRight: spacing.xs,
+  },
+  title: { ...typography.h1, color: colors.text },
   subtitle: {
     ...typography.body,
     color: colors.mutedText,
@@ -111,6 +145,11 @@ const styles = StyleSheet.create({
   label: {
     ...typography.bodyStrong,
     color: colors.text,
+    marginBottom: 2,
+  },
+  hint: {
+    ...typography.caption,
+    color: colors.mutedText,
     marginBottom: spacing.xs,
   },
   input: {

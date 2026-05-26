@@ -9,8 +9,11 @@ export const colors = {
   accent: '#5b6bff',
   accentMuted: '#eef0ff',
   success: '#16a34a',
+  successMuted: '#dcfce7',
   warning: '#d97706',
+  warningMuted: '#fef3c7',
   danger: '#dc2626',
+  dangerMuted: '#fee2e2',
   chipSelectedBg: '#f3f3f3',
 } as const;
 
