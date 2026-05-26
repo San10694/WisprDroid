@@ -1,5 +1,7 @@
 // Minimal design tokens for consistent spacing/typography across the app.
 
+import { Platform, type ViewStyle } from 'react-native';
+
 export const colors = {
   background: '#ffffff',
   surface: '#fafafa',
@@ -8,6 +10,7 @@ export const colors = {
   border: '#e8e8e8',
   accent: '#5b6bff',
   accentMuted: '#eef0ff',
+  accentSoft: '#f5f6ff',
   success: '#16a34a',
   successMuted: '#dcfce7',
   warning: '#d97706',
@@ -15,6 +18,7 @@ export const colors = {
   danger: '#dc2626',
   dangerMuted: '#fee2e2',
   chipSelectedBg: '#f3f3f3',
+  shadow: '#0f172a14',
 } as const;
 
 export const spacing = {
@@ -32,7 +36,23 @@ export const radii = {
   md: 12,
   lg: 16,
   xl: 24,
+  pill: 999,
 } as const;
+
+// Cross-platform card elevation. iOS gets a soft shadow; Android gets a small
+// material elevation so we don't have to draw shadows by hand on each surface.
+export const shadows: { card: ViewStyle } = {
+  card: Platform.select<ViewStyle>({
+    ios: {
+      shadowColor: '#0f172a',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.08,
+      shadowRadius: 8,
+    },
+    android: { elevation: 2 },
+    default: {},
+  }) as ViewStyle,
+};
 
 export type TextVariant =
   | 'h1'

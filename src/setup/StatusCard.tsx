@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View, type ViewStyle } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import { colors, radii, spacing, typography } from '@/theme/tokens';
@@ -8,6 +8,7 @@ type Props = {
   label: string;
   state: 'ok' | 'pending' | 'error';
   hint?: string;
+  onPress?: () => void;
 };
 
 type Visual = {
@@ -38,17 +39,15 @@ const VISUALS: Record<Props['state'], Visual> = {
   },
 };
 
-export function StatusCard({ label, state, hint }: Props): React.ReactElement {
+export function StatusCard({ label, state, hint, onPress }: Props): React.ReactElement {
   const v = VISUALS[state];
-  return (
-    <View
-      style={[
-        styles.row,
-        {
-          borderColor: hexWithAlpha(v.border, 0.35),
-        },
-      ]}
-    >
+  const containerStyle: ViewStyle = {
+    ...styles.row,
+    borderColor: hexWithAlpha(v.border, 0.35),
+  };
+
+  const content = (
+    <>
       <View style={[styles.badge, { backgroundColor: v.bg }]}>
         <Ionicons name={v.iconName} size={14} color={v.fg} />
       </View>
@@ -56,7 +55,34 @@ export function StatusCard({ label, state, hint }: Props): React.ReactElement {
         <Text style={styles.label}>{label}</Text>
         {hint ? <Text style={styles.hint}>{hint}</Text> : null}
       </View>
-    </View>
+      {onPress ? (
+        <Ionicons
+          name="chevron-forward"
+          size={18}
+          color={colors.mutedText}
+          style={styles.chevron}
+        />
+      ) : null}
+    </>
+  );
+
+  if (!onPress) {
+    return <View style={containerStyle}>{content}</View>;
+  }
+
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [
+        containerStyle,
+        pressed && styles.rowPressed,
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityHint={hint}
+    >
+      {content}
+    </Pressable>
   );
 }
 
@@ -83,6 +109,9 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
     marginBottom: spacing.sm,
   },
+  rowPressed: {
+    backgroundColor: colors.accentSoft,
+  },
   badge: {
     width: 22,
     height: 22,
@@ -90,6 +119,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: spacing.md,
+  },
+  chevron: {
+    marginLeft: spacing.sm,
   },
   label: { ...typography.bodyStrong, color: colors.text },
   hint: { ...typography.caption, color: colors.mutedText, marginTop: 2 },

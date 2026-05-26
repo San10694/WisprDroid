@@ -25,7 +25,7 @@ export default function App(): React.ReactElement {
           <Stack.Screen
             name="Home"
             component={HomeScreen}
-            options={{ title: 'WisprDroid' }}
+            options={{ headerShown: false }}
           />
           <Stack.Screen
             name="TestField"
