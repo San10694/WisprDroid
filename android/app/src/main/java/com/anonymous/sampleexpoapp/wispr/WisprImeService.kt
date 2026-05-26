@@ -552,7 +552,11 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
     // ------------ Helpers ------------
 
     private fun postProcess(text: String): String {
-        val withCaps = EditorInfoPolicy.applyCapitalization(text, capabilities.capitalization)
+        // Strip fillers / greetings BEFORE capitalization so sentence-case
+        // applies to the first surviving word (e.g. "oh, hello, what is …"
+        // -> "what is …" -> "What is …").
+        val filtered = TranscriptFilter.clean(text)
+        val withCaps = EditorInfoPolicy.applyCapitalization(filtered, capabilities.capitalization)
         return EditorInfoPolicy.applyPunctuation(withCaps, capabilities.allowPunctuation)
     }
 

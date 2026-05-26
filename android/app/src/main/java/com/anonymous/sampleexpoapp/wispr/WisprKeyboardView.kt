@@ -14,6 +14,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -24,6 +25,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import com.anonymous.sampleexpoapp.R
+import kotlin.math.max
 
 /**
  * Programmatic keyboard view — purposely avoids XML so the IME view has zero
@@ -79,6 +81,11 @@ class WisprKeyboardView(
     private val micGlyph: ImageView
     private val levelMeter: View
     private val levelHalo: View
+    // Two phase-offset ripple rings that pulse outward whenever the mic is in
+    // LISTENING/STREAMING. They sit at the bottom of the micWrap z-order so the
+    // mic oval is always painted on top.
+    private val ripple1: View
+    private val ripple2: View
     private val sideRow: LinearLayout
     private val backspaceBtn: View
     private val spaceBtn: TextView
@@ -99,6 +106,12 @@ class WisprKeyboardView(
     private var currentMicColor: Int = COLOR_MIC_IDLE
     private var micColorAnimator: ValueAnimator? = null
 
+    // Looping "listening" animations. Active only while the mic is in
+    // LISTENING/STREAMING so we don't burn the Choreographer when hidden.
+    private var breathAnimator: ValueAnimator? = null
+    private var rippleAnimator: ValueAnimator? = null
+    private var isListeningActive: Boolean = false
+
     // Push-to-talk gesture state. Distinguishes a quick tap from a hold;
     // tracks drag-away-to-cancel within a hold.
     private var micPointerDown = false
@@ -108,6 +121,10 @@ class WisprKeyboardView(
     init {
         orientation = VERTICAL
         setBackgroundColor(0xFF111418.toInt())
+        // Ripples can scale past the 112dp micWrap; let them paint into the
+        // surrounding LinearLayout area instead of being hard-clipped.
+        clipChildren = false
+        clipToPadding = false
         // Ensure the IME view doesn't slip under the gesture-nav bar or the
         // system IME control overlay on edge-to-edge Android. We listen for
         // window insets and apply the bottom system-bar inset as extra padding.
@@ -184,6 +201,31 @@ class WisprKeyboardView(
                     GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(0x1A5B6BFF)
+                    }
+                alpha = 0f
+            }
+
+        // Stroked ring drawables for the two emanating ripples. Stroked (not
+        // filled) so the rings read as expanding waves rather than blobs;
+        // white reads cleanly against the dark keyboard background and over
+        // the green active mic color.
+        ripple1 =
+            View(context).apply {
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.TRANSPARENT)
+                        setStroke(dp(2), 0xFFFFFFFF.toInt())
+                    }
+                alpha = 0f
+            }
+        ripple2 =
+            View(context).apply {
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.TRANSPARENT)
+                        setStroke(dp(2), 0xFFFFFFFF.toInt())
                     }
                 alpha = 0f
             }
@@ -288,6 +330,16 @@ class WisprKeyboardView(
             FrameLayout(context).apply {
                 clipChildren = false
                 clipToPadding = false
+                // Ripples first — bottom of z-order — so the mic oval and
+                // halo always paint on top of them as they expand outward.
+                addView(
+                    ripple1,
+                    FrameLayout.LayoutParams(dp(88), dp(88), Gravity.CENTER),
+                )
+                addView(
+                    ripple2,
+                    FrameLayout.LayoutParams(dp(88), dp(88), Gravity.CENTER),
+                )
                 addView(
                     levelHalo,
                     FrameLayout.LayoutParams(dp(112), dp(112), Gravity.CENTER),
@@ -455,8 +507,13 @@ class WisprKeyboardView(
     }
 
     fun setLevel(rms: Float) {
-        // Inner ring: stronger response, brighter alpha.
-        val innerAlpha = (rms * 1.6f).coerceIn(0f, 0.7f)
+        // Inner ring: stronger response, brighter alpha. While listening we
+        // floor the alpha to a small idle-glow so the meter doesn't snap on
+        // hard from invisible on the first audio frame.
+        val innerAlphaFromRms = (rms * 1.6f).coerceIn(0f, 0.7f)
+        val innerAlpha =
+            if (isListeningActive) max(BASE_LISTEN_GLOW_ALPHA, innerAlphaFromRms)
+            else innerAlphaFromRms
         levelMeter.alpha = innerAlpha
         val innerScale = 1f + rms * 0.4f
         levelMeter.scaleX = innerScale
@@ -543,6 +600,86 @@ class WisprKeyboardView(
         micGlyph.setImageResource(
             if (enabled) R.drawable.ic_mic else R.drawable.ic_mic_off,
         )
+        // Looping "alive" animations only run while we're actively listening.
+        if (active) startListeningAnimations() else stopListeningAnimations()
+    }
+
+    private fun startListeningAnimations() {
+        if (isListeningActive) return
+        isListeningActive = true
+
+        // Breathing pulse: the mic oval scales 1.00 → 1.05 with a synced
+        // alpha breath on the glyph. REVERSE keeps the cycle symmetric.
+        breathAnimator?.cancel()
+        breathAnimator =
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = BREATH_DURATION_MS
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                addUpdateListener { va ->
+                    val t = va.animatedValue as Float
+                    val scale = 1f + 0.05f * t
+                    micButton.scaleX = scale
+                    micButton.scaleY = scale
+                    micGlyph.alpha = 0.85f + 0.15f * t
+                }
+                start()
+            }
+
+        // Ripples: a single linear 0..1 animator drives BOTH rings — ripple2
+        // is phase-offset by 0.5 so there's always one ring in flight while
+        // the other resets. The reset is invisible because the ring is fully
+        // faded at t=1.
+        rippleAnimator?.cancel()
+        rippleAnimator =
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = RIPPLE_DURATION_MS
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = LinearInterpolator()
+                addUpdateListener { va ->
+                    val t = va.animatedValue as Float
+                    applyRipple(ripple1, t)
+                    applyRipple(ripple2, (t + 0.5f) % 1f)
+                }
+                start()
+            }
+    }
+
+    private fun stopListeningAnimations() {
+        if (!isListeningActive && breathAnimator == null && rippleAnimator == null) return
+        isListeningActive = false
+        breathAnimator?.cancel()
+        breathAnimator = null
+        rippleAnimator?.cancel()
+        rippleAnimator = null
+        micButton.scaleX = 1f
+        micButton.scaleY = 1f
+        micGlyph.alpha = 1f
+        ripple1.alpha = 0f
+        ripple1.scaleX = 1f
+        ripple1.scaleY = 1f
+        ripple2.alpha = 0f
+        ripple2.scaleX = 1f
+        ripple2.scaleY = 1f
+    }
+
+    private fun applyRipple(view: View, t: Float) {
+        // Scale 1.0 → 1.7 while fading alpha 0.55 → 0 linearly. Looks like
+        // a wave emanating outward from the mic edge.
+        val scale = 1f + 0.7f * t
+        view.scaleX = scale
+        view.scaleY = scale
+        view.alpha = (0.55f * (1f - t)).coerceIn(0f, 0.55f)
+    }
+
+    override fun onDetachedFromWindow() {
+        // Don't leak the Choreographer loop when the IME hides; ValueAnimator
+        // keeps ticking until explicitly cancelled.
+        stopListeningAnimations()
+        micColorAnimator?.cancel()
+        micColorAnimator = null
+        super.onDetachedFromWindow()
     }
 
     private fun animateMicColor(targetColor: Int) {
@@ -703,6 +840,11 @@ class WisprKeyboardView(
         private const val COLOR_MIC_DISABLED = 0xFF3F4451.toInt()
         // Hold longer than this in ms to enter push-to-talk; shorter is a tap.
         private const val MIC_HOLD_THRESHOLD_MS = 300L
+        // Listening-state animation tuning. Slow and gentle so the keyboard
+        // feels alive without being distracting.
+        private const val BREATH_DURATION_MS = 1300L
+        private const val RIPPLE_DURATION_MS = 1400L
+        private const val BASE_LISTEN_GLOW_ALPHA = 0.12f
         // Backspace hold-repeat tuning. Matches the system default's feel:
         // a brief pause after the initial tap, then char-delete at 20 cps,
         // then accelerate to word-delete after ~1.5s of continuous hold.
