@@ -31,8 +31,7 @@ class KeyboardSetupModule(private val reactCtx: ReactApplicationContext) :
     fun isKeyboardEnabled(promise: Promise) {
         try {
             val imm = imm() ?: return promise.reject("no_ime_service", "InputMethodManager unavailable")
-            val target = imeComponentName().flattenToString()
-            val enabled = imm.enabledInputMethodList.any { it.id == target }
+            val enabled = imm.enabledInputMethodList.any { matchesOurIme(it.id) }
             promise.resolve(enabled)
         } catch (t: Throwable) {
             promise.reject("error", t.message, t)
@@ -47,7 +46,7 @@ class KeyboardSetupModule(private val reactCtx: ReactApplicationContext) :
                     reactCtx.contentResolver,
                     Settings.Secure.DEFAULT_INPUT_METHOD,
                 )
-            promise.resolve(current == imeComponentName().flattenToString())
+            promise.resolve(matchesOurIme(current))
         } catch (t: Throwable) {
             promise.reject("error", t.message, t)
         }
@@ -113,6 +112,18 @@ class KeyboardSetupModule(private val reactCtx: ReactApplicationContext) :
 
     private fun imeComponentName(): ComponentName =
         ComponentName(reactCtx.packageName, WisprImeService::class.java.name)
+
+    // System-supplied IME ids come from `InputMethodInfo.getId()` and
+    // `Settings.Secure.DEFAULT_INPUT_METHOD`, which preserve the manifest's
+    // relative class name (e.g. "pkg/.wispr.WisprImeService"). A raw string
+    // compare against our locally built fully qualified id would always
+    // disagree. `ComponentName.unflattenFromString` resolves the leading-dot
+    // form to the fully qualified class name, so equality works in both cases.
+    private fun matchesOurIme(idString: String?): Boolean {
+        if (idString.isNullOrEmpty()) return false
+        val comp = ComponentName.unflattenFromString(idString) ?: return false
+        return comp == imeComponentName()
+    }
 
     companion object {
         const val NAME = "KeyboardSetup"
