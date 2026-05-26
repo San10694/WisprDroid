@@ -64,75 +64,119 @@ The IME process is separate from the RN app process. They share configuration th
 - **Android Studio** with the SDK + an emulator OR a physical Android device (recommended for the demo because the mic is real).
 - **JDK 17** (Android Studio bundles one).
 - **`adb`** on your `PATH`.
-- A **Deepgram API key** ([deepgram.com](https://deepgram.com/), free tier works for development).
+- A **Deepgram API key** ([deepgram.com](https://deepgram.com/), free tier works for development). _Or_ a **Gemini API key** ([Google AI Studio](https://aistudio.google.com/apikey)) if you want to A/B with Gemini Live — see [Choosing the STT provider](#choosing-the-stt-provider).
+
+---
+
+## Quick start
+
+```bash
+# one-time
+npm run setup
+cp server/.env.example server/.env   # then paste your DEEPGRAM_API_KEY
+
+# every time — three terminals
+# T1
+npm run server            # http://localhost:8787
+# T2
+npm start                 # Metro bundler
+# T3
+npm run android:install   # build + install APK on the connected device
+npm run demo:setup        # adb reverse + grant mic + enable + set WisprDroid IME
+
+# optional
+npm run adb:logs          # live logcat (wispr.ime, wispr.ws, wispr.audio, wispr.metrics)
+```
+
+Open the **WisprDroid** app once installed, head to **Try the keyboard**, tap the mic, and start dictating.
 
 ---
 
 ## Setup
 
-### 1. Install dependencies
+The repo is set up so that one command runs the server, one command runs the app, and one command wires the phone for the demo. Three terminals, three lines.
+
+### 0. One-time install
 
 ```bash
-npm install --legacy-peer-deps
-cd server && npm install && cd ..
+npm run setup
 ```
 
-### 2. Configure the server
+This installs root deps with `--legacy-peer-deps` (Expo + React 19 alignment) and then the server deps. After it finishes, copy the env template and paste your Deepgram key:
 
 ```bash
-cd server
-cp .env.example .env
-# Edit .env and paste your DEEPGRAM_API_KEY.
-npm run dev
-# -> server listening on 0.0.0.0:8787
+cp server/.env.example server/.env
+# edit server/.env -> set DEEPGRAM_API_KEY=...
 ```
 
-Verify: `curl http://localhost:8787/healthz`.
-
-### 3. Build and install the Android app
-
-Connect a USB device (developer mode + USB debugging on) **or** start an emulator.
+### Terminal 1 — server
 
 ```bash
-# From the repo root:
-npx expo run:android
+npm run server
 ```
 
-This compiles the native code (Kotlin IME + RN bridge) and installs the debug APK on the connected device/emulator.
+Passthrough to `server/npm run dev` (tsx watch). Server listens on `http://0.0.0.0:8787`. Verify with `curl http://localhost:8787/healthz` — should return `{"ok":true}`.
 
-### 4. Make the phone reach the server
-
-Choose one:
-
-- **USB-connected device (recommended)**:
-
-  ```bash
-  npm run adb:reverse
-  # -> phone can now reach the laptop at ws://localhost:8787
-  ```
-
-  In the app's Settings, set Server URL to `ws://localhost:8787/v1/stream`.
-
-- **Android emulator**: leave Server URL as `ws://10.0.2.2:8787/v1/stream` (the emulator's alias for the host).
-
-- **Wi-Fi (phone + laptop on the same network)**: find your laptop's LAN IP (`ipconfig getifaddr en0` on macOS) and set Server URL to `ws://192.168.x.y:8787/v1/stream`. Cleartext is allowed in debug builds for `192.168.x.x`.
-
-### 5. Enable the keyboard
-
-In the WisprDroid app on the device:
-
-1. Tap **Grant microphone permission** (or run `npm run adb:grant-mic`).
-2. Tap **Open keyboard settings** → toggle WisprDroid Voice on → back to the app.
-3. Tap **Switch to WisprDroid** → pick WisprDroid in the picker.
-4. Open **Try the keyboard** and tap the mic.
-
-The `adb` shortcut for steps 2–3:
+### Terminal 2 — Metro bundler
 
 ```bash
-npm run adb:enable-ime
+npm start
 ```
 
-You should see partial transcripts in ~400ms and a final after you stop speaking.
+Starts the Expo/Metro JS bundler. The app on the device connects here over `adb reverse` (set up by step 3).
+
+### Terminal 3 — build, install, and wire the phone
+
+Plug in a device with USB debugging on (or start an emulator) and confirm with `adb devices`. Then:
+
+```bash
+npm run android:install   # ~30–90 seconds on first build
+npm run demo:setup
+```
+
+- `android:install` runs `./gradlew :app:installDebug` directly, which is more reliable than `npx expo run:android` when multiple devices/emulators are around (no interactive picker).
+- `demo:setup` does three things in sequence: `adb reverse` for `tcp:8787` (server) **and** `tcp:8081` (Metro bundler) so the phone reaches both at `localhost`, grants `RECORD_AUDIO`, and enables + selects WisprDroid as the default IME.
+
+After this, open the WisprDroid app on the device — all status badges should be green.
+
+### Make the phone reach the server
+
+`npm run demo:setup` covers the **USB-connected device** path with `adb reverse`, so the in-app default `Server URL` of `ws://localhost:8787/v1/stream` works out of the box. For other setups, update **Settings → Server URL** in the app:
+
+- **Android emulator**: `ws://10.0.2.2:8787/v1/stream` (emulator's host alias).
+- **Wi-Fi (phone + laptop on the same network)**: `ws://<laptop-LAN-IP>:8787/v1/stream` (`ipconfig getifaddr en0` on macOS). Cleartext is allowed in debug builds for `192.168.x.x` via the [debug network security overlay](android/app/src/debug/res/xml/network_security_config.xml).
+
+### Choosing the STT provider
+
+The server can route the audio stream to either **Deepgram Nova-2/3** (default) or **Google Gemini Live**. The keyboard and wire protocol are unchanged — only the server's upstream differs. Switching is two env vars and a server restart; no app rebuild.
+
+```bash
+# server/.env
+STT_PROVIDER=gemini
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-live-2.5-flash-preview   # default; override if needed
+```
+
+Then restart `npm run server`. Confirm with `curl http://localhost:8787/healthz` — `sttProvider` should reflect the new value.
+
+**What to expect when switching to Gemini:**
+
+- **Higher first-partial latency** (~400–700 ms typical) than Deepgram's 200–300 ms. Gemini Live is a conversational multimodal model, not a dedicated STT, so it's heavier.
+- **Different formatting**. Even with a verbatim system instruction, Gemini may apply smart punctuation or skip filler words. Transcripts are not byte-identical to Deepgram's.
+- **Partial → final semantics**: Gemini emits cumulative transcription deltas; the server accumulates them and maps `inputTranscription.finished` or `turnComplete` to our `final` frame. The IME doesn't notice the difference.
+- **Mandatory AUDIO modality on native-audio Live models.** All current public Gemini Live models (`gemini-3.1-flash-live-preview`, `gemini-2.5-flash-native-audio-*`) reject `responseModalities: [TEXT]` with a 1011 close. We work around it by running the session in AUDIO modality and reading the transcript out of `inputAudioTranscription`; the model's audio response is generated but ignored. This means **Gemini burns some output audio tokens you don't use** — expect cost per minute to be higher than the naive token math suggests.
+- **Model availability varies by API key.** If your key doesn't have the configured model enabled (a 1008 close on connect), the server logs the bidiGenerateContent-capable models that *are* available — copy one into `GEMINI_MODEL` and restart.
+- The whole-file fallback at `POST /v1/transcribe` still uses Deepgram regardless of `STT_PROVIDER`; it 503s with a clear error if `DEEPGRAM_API_KEY` is unset.
+
+### Reset / troubleshooting
+
+- If the device IME silently reverts after a reinstall or `force-stop`, re-run `npm run demo:setup`.
+- To wipe IME state entirely: `adb shell ime reset`.
+- If `npm run android:install` fails on a fresh clone with "SDK location not found", create `android/local.properties` with `sdk.dir=/path/to/Android/sdk`.
+- **"Unable to load script" red-screen on device launch** — the phone can't reach Metro at `localhost:8081`. Re-run `npm run demo:setup` (or just `npm run adb:reverse`) and reload the app. Verify with `adb reverse --list` — you should see both `tcp:8787` and `tcp:8081`.
+- **Keyboard stuck on "Finishing…"** — enable **Settings → Show latency overlay** in the WisprDroid app and re-try. The dev HUD at the bottom of the keyboard shows `bytes=` and `state=`. `bytes=0` means audio isn't reaching the WS write path (mic/permission issue); growing `bytes` with no transcripts means upstream (Deepgram) — check the server terminal for `audio_progress` and `deepgram` log lines. The keyboard now auto-recovers after 3s if no final arrives.
+
+You should see partial transcripts in ~400 ms and a final after you stop speaking.
 
 ---
 
