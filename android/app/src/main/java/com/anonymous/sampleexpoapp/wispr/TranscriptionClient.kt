@@ -48,6 +48,10 @@ class TranscriptionClient(
 
     fun connect(url: String, language: String, punctuate: Boolean) {
         if (socket != null) return
+        // Seq numbers are scoped to the WS session on the server; reset our
+        // local dedup counter so partials/finals from the new session aren't
+        // mistaken for out-of-order frames from the previous one.
+        lastSeq = 0
         val req =
             try {
                 Request.Builder().url(url).build()
