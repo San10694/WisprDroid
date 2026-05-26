@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Release default: HTTPS / WSS only.
+  Debug overlay (android/app/src/debug/res/xml/network_security_config.xml)
+  loosens cleartext for localhost, 10.0.2.2, and common LAN ranges so the
+  IME can talk to a dev server on the developer's laptop.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
