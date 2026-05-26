@@ -19,6 +19,8 @@ npm run dev
 
 Server listens on `http://0.0.0.0:8787` by default.
 
+> Tip: from the repo root you can run `npm run server` instead of `cd server && npm run dev` — it's a passthrough to the same script.
+
 ## Wire protocol (WebSocket)
 
 Client → server:

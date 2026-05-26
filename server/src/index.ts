@@ -42,8 +42,11 @@ async function main(): Promise<void> {
   app.get('/healthz', async () => ({
     ok: true,
     service: 'wispr-server',
+    sttProvider: env.STT_PROVIDER,
     deepgramKeyConfigured: Boolean(env.DEEPGRAM_API_KEY),
-    model: env.DEEPGRAM_MODEL,
+    geminiKeyConfigured: Boolean(env.GEMINI_API_KEY),
+    deepgramModel: env.DEEPGRAM_MODEL,
+    geminiModel: env.GEMINI_MODEL,
     language: env.DEEPGRAM_LANGUAGE,
   }));
 

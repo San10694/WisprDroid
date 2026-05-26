@@ -3,7 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 
 import { env, allowedOrigins } from './config.js';
-import { openDeepgram, type DeepgramHandle } from './deepgramClient.js';
+import {
+  activeProviderName,
+  openSttProvider,
+  type SttHandle,
+  type SttOpenOptions,
+} from './stt/index.js';
 import {
   clientMessageSchema,
   startMessageSchema,
@@ -35,13 +40,20 @@ export async function registerWsRoute(app: FastifyInstance): Promise<void> {
       }
 
       let state: SessionState = 'awaiting_start';
-      let dg: DeepgramHandle | null = null;
+      let provider: SttHandle | null = null;
       let bytesIn = 0;
+      let lastProgressLog = 0;
       let outboundSeq = 0;
       let lastPartial = '';
+      // Whether we have already emitted a `final` to the client this session.
+      // Used to synthesize an empty `final` if upstream closes during finalize
+      // without ever giving us a transcript — keeps the client state machine
+      // from getting stuck in FINALIZING.
+      let finalSent = false;
       const startedAt = Date.now();
       let firstFrameAt: number | null = null;
       let firstPartialAt: number | null = null;
+      let startCfg: ReturnType<typeof startMessageSchema.parse> | null = null;
 
       const heartbeat = setInterval(() => {
         try {
@@ -55,13 +67,13 @@ export async function registerWsRoute(app: FastifyInstance): Promise<void> {
         if (state === 'closed') return;
         state = 'closed';
         clearInterval(heartbeat);
-        if (dg) {
+        if (provider) {
           try {
-            dg.close();
+            provider.close();
           } catch {
             // ignore
           }
-          dg = null;
+          provider = null;
         }
         if (socket.readyState === socket.OPEN) {
           socket.close(graceful ? 1000 : 1011, reason.slice(0, 120));
@@ -78,6 +90,99 @@ export async function registerWsRoute(app: FastifyInstance): Promise<void> {
         );
       };
 
+      const buildProviderOpts = (
+        cfg: NonNullable<typeof startCfg>,
+      ): SttOpenOptions => ({
+        sampleRate: 16000,
+        encoding: 'linear16',
+        language: cfg.language,
+        punctuate: cfg.punctuate,
+        model: cfg.model,
+        logger: log,
+      });
+
+      const wireProvider = (p: SttHandle): void => {
+        const providerName = activeProviderName();
+        p.ready
+          .then(() => {
+            if (state === 'closed' || p !== provider) return;
+            if (state === 'finalizing') {
+              log.info(
+                { ms: Date.now() - startedAt },
+                'stt upstream opened during finalize; flushing',
+              );
+              p.finalize();
+              return;
+            }
+            state = 'streaming';
+            send(socket, { type: 'ready', reqId });
+            log.info(
+              { provider: providerName, ms: Date.now() - startedAt },
+              'stt upstream ready',
+            );
+          })
+          .catch(() => {
+            // Connect failure surfaces through onError; nothing to do here.
+          });
+
+        p.onTranscript((t) => {
+          if (state === 'closed' || p !== provider) return;
+          if (t.text === lastPartial && !t.isFinal) return;
+          if (t.isFinal) {
+            lastPartial = '';
+            finalSent = true;
+            send(socket, {
+              type: 'final',
+              seq: ++outboundSeq,
+              text: t.text,
+              ts: Date.now(),
+            });
+          } else {
+            if (firstPartialAt === null) {
+              firstPartialAt = Date.now();
+            }
+            lastPartial = t.text;
+            send(socket, {
+              type: 'partial',
+              seq: ++outboundSeq,
+              text: t.text,
+              ts: Date.now(),
+            });
+          }
+        });
+
+        p.onError((err) => {
+          if (p !== provider) return;
+          log.error({ err, provider: providerName }, 'stt upstream error');
+          send(socket, {
+            type: 'error',
+            code: 'upstream',
+            message: err.message ?? 'upstream error',
+          });
+          closeSession(false, 'upstream_error');
+        });
+
+        p.onClose((code, reason) => {
+          if (p !== provider) return;
+          log.info(
+            { code, reason, provider: providerName },
+            'stt upstream closed',
+          );
+          if (state === 'finalizing' && !finalSent) {
+            send(socket, {
+              type: 'final',
+              seq: ++outboundSeq,
+              text: '',
+              ts: Date.now(),
+            });
+            finalSent = true;
+          }
+          if (state === 'streaming' || state === 'finalizing') {
+            closeSession(true, `upstream_close:${code}`);
+          }
+        });
+      };
+
       const startUpstream = (input: unknown): void => {
         const parsed = startMessageSchema.safeParse(input);
         if (!parsed.success) {
@@ -92,73 +197,24 @@ export async function registerWsRoute(app: FastifyInstance): Promise<void> {
 
         state = 'connecting_upstream';
         const cfg = parsed.data;
+        startCfg = cfg;
+        const providerName = activeProviderName();
 
         log.info(
           {
+            provider: providerName,
             sampleRate: cfg.sampleRate,
             encoding: cfg.encoding,
             language: cfg.language,
-            model: cfg.model ?? env.DEEPGRAM_MODEL,
+            model:
+              cfg.model ??
+              (providerName === 'gemini' ? env.GEMINI_MODEL : env.DEEPGRAM_MODEL),
           },
-          'opening deepgram upstream',
+          'opening stt upstream',
         );
 
-        dg = openDeepgram({
-          sampleRate: 16000,
-          encoding: 'linear16',
-          language: cfg.language,
-          punctuate: cfg.punctuate,
-          model: cfg.model ?? env.DEEPGRAM_MODEL,
-          interimResults: true,
-          endpointingMs: 300,
-        });
-
-        dg.socket.once('open', () => {
-          if (state === 'closed') return;
-          state = 'streaming';
-          send(socket, { type: 'ready', reqId });
-          log.info({ ms: Date.now() - startedAt }, 'deepgram ready');
-        });
-
-        dg.onTranscript((t) => {
-          if (state === 'closed') return;
-          if (t.text === lastPartial && !t.isFinal) return; // dedupe identical partials
-          if (t.isFinal) {
-            lastPartial = '';
-            send(socket, {
-              type: 'final',
-              seq: ++outboundSeq,
-              text: t.text,
-              ts: Date.now(),
-            });
-          } else {
-            if (firstPartialAt === null) firstPartialAt = Date.now();
-            lastPartial = t.text;
-            send(socket, {
-              type: 'partial',
-              seq: ++outboundSeq,
-              text: t.text,
-              ts: Date.now(),
-            });
-          }
-        });
-
-        dg.onError((err) => {
-          log.error({ err }, 'deepgram error');
-          send(socket, {
-            type: 'error',
-            code: 'upstream',
-            message: err.message ?? 'upstream error',
-          });
-          closeSession(false, 'upstream_error');
-        });
-
-        dg.onClose((code, reason) => {
-          log.info({ code, reason }, 'deepgram closed');
-          if (state === 'streaming' || state === 'finalizing') {
-            closeSession(true, `upstream_close:${code}`);
-          }
-        });
+        provider = openSttProvider(buildProviderOpts(cfg));
+        wireProvider(provider);
       };
 
       socket.on('message', (raw: Buffer, isBinary: boolean) => {
@@ -180,8 +236,17 @@ export async function registerWsRoute(app: FastifyInstance): Promise<void> {
             closeSession(false, 'too_large');
             return;
           }
-          if (firstFrameAt === null) firstFrameAt = Date.now();
-          dg?.sendAudio(raw);
+          if (firstFrameAt === null) {
+            firstFrameAt = Date.now();
+          }
+          provider?.sendAudio(raw);
+          // Log a heartbeat every ~64KB (~1s of 16kHz PCM16) so audio flow is
+          // visible in real time. Without this, "no transcripts" is impossible
+          // to distinguish from "no audio reaching server".
+          if (bytesIn - lastProgressLog >= 64 * 1024) {
+            lastProgressLog = bytesIn;
+            log.info({ bytesIn, sinceStartMs: Date.now() - startedAt }, 'audio_progress');
+          }
           return;
         }
 
@@ -222,9 +287,13 @@ export async function registerWsRoute(app: FastifyInstance): Promise<void> {
           }
           startUpstream(payload);
         } else if (msg.data.type === 'stop') {
-          if (state === 'streaming' || state === 'connecting_upstream') {
+          if (state === 'streaming') {
             state = 'finalizing';
-            dg?.finalize();
+            provider?.finalize();
+          } else if (state === 'connecting_upstream') {
+            // Upstream not open yet — flag finalize; the ready handler will
+            // flush as soon as the upstream is open.
+            state = 'finalizing';
           }
         }
       });

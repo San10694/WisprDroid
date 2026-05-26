@@ -1,43 +1,24 @@
 import WebSocket from 'ws';
 
-import { env } from './config.js';
-
-export interface DeepgramOpenOptions {
-  sampleRate: 16000;
-  encoding: 'linear16';
-  language: string;
-  punctuate: boolean;
-  model: string;
-  interimResults: boolean;
-  endpointingMs: number;
-}
-
-export interface DeepgramTranscript {
-  text: string;
-  isFinal: boolean;
-  speechFinal: boolean;
-}
-
-export interface DeepgramHandle {
-  socket: WebSocket;
-  onTranscript(cb: (t: DeepgramTranscript) => void): void;
-  onError(cb: (err: Error) => void): void;
-  onClose(cb: (code: number, reason: string) => void): void;
-  sendAudio(frame: Buffer): boolean;
-  finalize(): void;
-  close(): void;
-}
+import { env } from '../config.js';
+import type { SttHandle, SttOpenOptions, SttTranscript } from './index.js';
 
 const DG_BASE = 'wss://api.deepgram.com/v1/listen';
 
-export function openDeepgram(opts: DeepgramOpenOptions): DeepgramHandle {
+/**
+ * Deepgram streaming STT implementation.
+ *
+ * Opens a WebSocket to Deepgram's `listen` endpoint and translates its
+ * `Results` frames into our generic `SttTranscript` shape.
+ */
+export function openDeepgram(opts: SttOpenOptions): SttHandle {
   const qs = new URLSearchParams({
     encoding: opts.encoding,
     sample_rate: String(opts.sampleRate),
-    interim_results: String(opts.interimResults),
+    interim_results: 'true',
     punctuate: String(opts.punctuate),
-    endpointing: String(opts.endpointingMs),
-    model: opts.model,
+    endpointing: '300',
+    model: opts.model ?? env.DEEPGRAM_MODEL,
     language: opts.language,
     smart_format: 'true',
     channels: '1',
@@ -50,9 +31,16 @@ export function openDeepgram(opts: DeepgramOpenOptions): DeepgramHandle {
     perMessageDeflate: false,
   });
 
-  const transcriptCbs: Array<(t: DeepgramTranscript) => void> = [];
+  const transcriptCbs: Array<(t: SttTranscript) => void> = [];
   const errorCbs: Array<(err: Error) => void> = [];
   const closeCbs: Array<(code: number, reason: string) => void> = [];
+
+  const ready = new Promise<void>((resolve, reject) => {
+    socket.once('open', () => resolve());
+    socket.once('error', (err) => reject(err));
+  });
+  // Avoid unhandled-rejection noise; consumers observe errors via onError().
+  ready.catch(() => {});
 
   socket.on('message', (raw: WebSocket.RawData) => {
     try {
@@ -60,10 +48,9 @@ export function openDeepgram(opts: DeepgramOpenOptions): DeepgramHandle {
       if (payload?.type === 'Results') {
         const alt = payload?.channel?.alternatives?.[0];
         if (typeof alt?.transcript === 'string' && alt.transcript.length > 0) {
-          const t: DeepgramTranscript = {
+          const t: SttTranscript = {
             text: alt.transcript,
             isFinal: Boolean(payload.is_final),
-            speechFinal: Boolean(payload.speech_final),
           };
           for (const cb of transcriptCbs) cb(t);
         }
@@ -84,7 +71,7 @@ export function openDeepgram(opts: DeepgramOpenOptions): DeepgramHandle {
   });
 
   return {
-    socket,
+    ready,
     onTranscript: (cb) => transcriptCbs.push(cb),
     onError: (cb) => errorCbs.push(cb),
     onClose: (cb) => closeCbs.push(cb),
@@ -95,7 +82,6 @@ export function openDeepgram(opts: DeepgramOpenOptions): DeepgramHandle {
     },
     finalize: () => {
       if (socket.readyState === WebSocket.OPEN) {
-        // Deepgram's "CloseStream" command tells the server to flush + emit final transcripts.
         socket.send(JSON.stringify({ type: 'CloseStream' }));
       }
     },

@@ -6,6 +6,16 @@ const DG_URL = 'https://api.deepgram.com/v1/listen';
 
 export async function registerUploadRoute(app: FastifyInstance): Promise<void> {
   app.post('/v1/transcribe', async (req, reply) => {
+    // The whole-file fallback always uses Deepgram's batch API, regardless of
+    // STT_PROVIDER for the streaming route. If no Deepgram key is configured,
+    // the endpoint reports itself unavailable rather than 500'ing.
+    const dgKey = env.DEEPGRAM_API_KEY;
+    if (!dgKey) {
+      return reply
+        .code(503)
+        .send({ error: 'whole-file transcription disabled (no DEEPGRAM_API_KEY)' });
+    }
+
     const file = await req.file();
     if (!file) {
       return reply.code(400).send({ error: 'multipart audio file required' });
@@ -26,7 +36,7 @@ export async function registerUploadRoute(app: FastifyInstance): Promise<void> {
     const upstream = await fetch(`${DG_URL}?${qs.toString()}`, {
       method: 'POST',
       headers: {
-        Authorization: `Token ${env.DEEPGRAM_API_KEY}`,
+        Authorization: `Token ${dgKey}`,
         'Content-Type': file.mimetype || 'application/octet-stream',
       },
       body: buf,
