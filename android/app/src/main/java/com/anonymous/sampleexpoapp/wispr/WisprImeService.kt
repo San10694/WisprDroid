@@ -33,6 +33,11 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         private const val TAG = "wispr.ime"
         private const val METRICS_TAG = "wispr.metrics"
         private const val MAX_SESSION_MS = 60_000L
+        // Hard ceiling for how long we'll show "Finishing…" after sending stop.
+        // If neither a final transcript nor a socket close arrives by then,
+        // we commit whatever partial we have and return to idle.
+        private const val FINALIZE_TIMEOUT_MS = 3_000L
+        private const val PTT_HINT = "Release to send · drag away to cancel"
     }
 
     private enum class State { IDLE, CONNECTING, LISTENING, STREAMING, FINALIZING, ERROR, DISABLED }
@@ -47,6 +52,7 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
     private val audio =
         AudioStreamer(
             onFrame = ::onAudioFrame,
@@ -89,6 +95,12 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
     // Composing region state — the partial currently shown in the editor.
     private var composing: String = ""
     private var sessionCapKickoff: Runnable? = null
+    private var finalizeWatchdog: Runnable? = null
+
+    // True while a push-to-talk session is in progress (mic held, not tapped).
+    // Used to render the PTT subtitle and to know whether to commit-or-cancel
+    // on release.
+    private var pttHold = false
 
     override fun onCreateInputView(): View {
         val v = WisprKeyboardView(this)
@@ -155,14 +167,53 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         }
     }
 
-    override fun onMicLongPressStart() {
-        // For v1 we keep tap-toggle semantics. Long-press still triggers start;
-        // a future push-to-talk mode would stop on release.
-        if (state == State.IDLE) onMicTapped()
+    override fun onMicHoldStart() {
+        // Push-to-talk: begin streaming and remain in PTT mode until release.
+        // The mic-tap handler is independently still available for the
+        // tap-toggle workflow.
+        when (state) {
+            State.IDLE, State.ERROR -> {
+                if (!hasMicPermission()) {
+                    state = State.ERROR
+                    view?.render(WisprKeyboardView.State.NO_PERMISSION)
+                    return
+                }
+                if (!capabilities.micAllowed) return
+                pttHold = true
+                startSession()
+                renderForCurrentState()
+            }
+            else -> {
+                // If we're already in a session (e.g. the user tapped to start
+                // and is now holding), ignore the hold-start so we don't
+                // double-fire. The release will still call onMicHoldEnd which
+                // we treat as a normal stop when pttHold is false.
+            }
+        }
     }
 
-    override fun onMicLongPressEnd() {
-        // no-op in tap-toggle mode
+    override fun onMicHoldEnd(commit: Boolean) {
+        if (!pttHold) return
+        pttHold = false
+        when (state) {
+            State.CONNECTING, State.LISTENING, State.STREAMING -> {
+                if (commit) {
+                    state = State.FINALIZING
+                    stopSession(cancel = false)
+                } else {
+                    // Drag-away-cancel: kill the session without inserting
+                    // anything. The composing text (if any) is dropped too.
+                    val ic = currentInputConnection
+                    ic?.finishComposingText()
+                    composing = ""
+                    cleanupSession(commitInFlight = false)
+                    state = State.IDLE
+                }
+            }
+            else -> {
+                // FINALIZING / IDLE / ERROR / DISABLED — nothing useful to do.
+            }
+        }
     }
 
     override fun onCancelTapped() {
@@ -183,6 +234,23 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
             stopSession(cancel = false)
         }
         sendDownUp(KeyEvent.KEYCODE_DEL)
+    }
+
+    override fun onBackspaceWord() {
+        val ic = currentInputConnection ?: return
+        if (composing.isNotEmpty()) {
+            ic.finishComposingText()
+            composing = ""
+            stopSession(cancel = false)
+        }
+        val before = ic.getTextBeforeCursor(64, 0) ?: return
+        if (before.isEmpty()) return
+        // Trim trailing whitespace then back to the next whitespace boundary.
+        var i = before.length
+        while (i > 0 && before[i - 1].isWhitespace()) i--
+        while (i > 0 && !before[i - 1].isWhitespace()) i--
+        val toDelete = before.length - i
+        if (toDelete > 0) ic.deleteSurroundingText(toDelete, 0)
     }
 
     override fun onSpace() {
@@ -267,8 +335,10 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         audio.stop()
         if (!cancel) {
             transcription.sendStop()
+            armFinalizeWatchdog()
         } else {
             transcription.close()
+            cancelFinalizeWatchdog()
         }
         sessionCapKickoff?.let { mainHandler.removeCallbacks(it) }
         sessionCapKickoff = null
@@ -283,13 +353,39 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         transcription.close()
         sessionCapKickoff?.let { mainHandler.removeCallbacks(it) }
         sessionCapKickoff = null
+        cancelFinalizeWatchdog()
+        pttHold = false
+    }
+
+    private fun armFinalizeWatchdog() {
+        cancelFinalizeWatchdog()
+        finalizeWatchdog =
+            Runnable {
+                if (state != State.FINALIZING) return@Runnable
+                Log.w(TAG, "finalize watchdog fired; forcing IDLE")
+                val ic = currentInputConnection
+                if (composing.isNotEmpty()) {
+                    ic?.finishComposingText()
+                    composing = ""
+                }
+                transcription.close()
+                state = State.IDLE
+            }
+                .also { mainHandler.postDelayed(it, FINALIZE_TIMEOUT_MS) }
+    }
+
+    private fun cancelFinalizeWatchdog() {
+        finalizeWatchdog?.let { mainHandler.removeCallbacks(it) }
+        finalizeWatchdog = null
     }
 
     // ------------ Audio + WS callbacks ------------
 
     private fun onAudioFrame(frame: ByteArray, length: Int) {
         // This is the audio thread. OkHttp dispatches the WS write internally.
-        if (firstFrameAt == 0L) firstFrameAt = SystemClock.elapsedRealtime()
+        if (firstFrameAt == 0L) {
+            firstFrameAt = SystemClock.elapsedRealtime()
+        }
         lastAudioAt = firstFrameAt
         bytesUploaded += length
         transcription.sendFrame(frame, length)
@@ -331,20 +427,26 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
 
     private fun onFinal(rawText: String) {
         val text = postProcess(rawText)
-        val ic = currentInputConnection ?: return
-        ic.finishComposingText()
-        if (text.isNotEmpty()) {
-            // Append a trailing space if there's likely more dictation; users can backspace if not.
-            ic.commitText(if (capabilities.allowPunctuation) "$text " else text, 1)
+        val ic = currentInputConnection
+        // Insertion is best-effort: even if the InputConnection has gone away
+        // (rotation, focus change race), we MUST still advance the state machine
+        // out of FINALIZING — otherwise the keyboard hangs on "Finishing…".
+        if (ic != null) {
+            ic.finishComposingText()
+            if (text.isNotEmpty()) {
+                // Append a trailing space if there's likely more dictation; users can backspace if not.
+                ic.commitText(if (capabilities.allowPunctuation) "$text " else text, 1)
+            }
+            if (Prefs.autoSendOnFinal(this) && capabilities.sendActionId == EditorInfo.IME_ACTION_SEND) {
+                ic.performEditorAction(EditorInfo.IME_ACTION_SEND)
+            }
+        } else {
+            Log.w(TAG, "onFinal: currentInputConnection is null; skipping insertion")
         }
         composing = ""
+        cancelFinalizeWatchdog()
         val now = SystemClock.elapsedRealtime()
         Log.d(METRICS_TAG, "final_after_last_audio_ms=${now - lastAudioAt} session_ms=${now - micOpenAt} bytes=$bytesUploaded")
-
-        // Auto-send on final for chat-style fields.
-        if (Prefs.autoSendOnFinal(this) && capabilities.sendActionId == EditorInfo.IME_ACTION_SEND) {
-            ic.performEditorAction(EditorInfo.IME_ACTION_SEND)
-        }
 
         // Session has ended cleanly.
         state = State.IDLE
@@ -361,15 +463,33 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
                 "rate_limited" -> "Try again in a moment"
                 else -> "Something went wrong"
             }
+        cancelFinalizeWatchdog()
         state = State.ERROR
         view?.render(WisprKeyboardView.State.ERROR, display)
         audio.stop()
     }
 
     private fun onWsClosed(code: Int, reason: String) {
-        if (state == State.STREAMING || state == State.LISTENING || state == State.CONNECTING) {
-            state = State.ERROR
-            view?.render(WisprKeyboardView.State.ERROR, "Disconnected")
+        when (state) {
+            State.STREAMING, State.LISTENING, State.CONNECTING -> {
+                state = State.ERROR
+                view?.render(WisprKeyboardView.State.ERROR, "Disconnected")
+            }
+            State.FINALIZING -> {
+                // We asked to stop and the server closed without sending a final.
+                // Commit whatever partial we had and return to idle — no error UI,
+                // this is the "soft success" path.
+                Log.d(TAG, "ws closed during FINALIZING (code=$code); soft-finishing")
+                if (composing.isNotEmpty()) {
+                    currentInputConnection?.finishComposingText()
+                    composing = ""
+                }
+                cancelFinalizeWatchdog()
+                state = State.IDLE
+            }
+            else -> {
+                // IDLE / ERROR / DISABLED — nothing to do.
+            }
         }
         audio.stop()
     }
@@ -381,8 +501,14 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         when (state) {
             State.IDLE -> v.render(WisprKeyboardView.State.IDLE)
             State.CONNECTING -> v.render(WisprKeyboardView.State.CONNECTING)
-            State.LISTENING -> v.render(WisprKeyboardView.State.LISTENING)
-            State.STREAMING -> v.render(WisprKeyboardView.State.STREAMING)
+            State.LISTENING -> {
+                v.render(WisprKeyboardView.State.LISTENING)
+                if (pttHold) v.setStatusSubtitle(PTT_HINT)
+            }
+            State.STREAMING -> {
+                v.render(WisprKeyboardView.State.STREAMING)
+                if (pttHold) v.setStatusSubtitle(PTT_HINT)
+            }
             State.FINALIZING -> v.render(WisprKeyboardView.State.FINALIZING)
             State.ERROR -> v.render(WisprKeyboardView.State.ERROR)
             State.DISABLED -> v.render(WisprKeyboardView.State.DISABLED, capabilities.micDisabledReason)

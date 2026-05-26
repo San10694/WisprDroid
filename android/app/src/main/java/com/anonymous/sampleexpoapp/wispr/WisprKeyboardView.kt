@@ -1,24 +1,42 @@
 package com.anonymous.sampleexpoapp.wispr
 
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.annotation.DrawableRes
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import com.anonymous.sampleexpoapp.R
 
 /**
  * Programmatic keyboard view — purposely avoids XML so the IME view has zero
  * inflation cost at process cold start.
+ *
+ * Visual model:
+ *   - Outer ring `levelHalo` (faded accent) and inner ring `levelMeter` (more
+ *     visible accent) sit behind the 88dp mic oval inside a non-clipping wrap.
+ *     Both rings respond to `setLevel(rms)` with slightly different curves so
+ *     the meter feels alive without being noisy.
+ *   - Side row uses vector icons (globe, backspace, default-enter), with the
+ *     enter pill switching to a text label ("Send" / "Go" / "Search" / "Next" /
+ *     "Done") whenever the host editor advertises an IME action.
  */
 @SuppressLint("ViewConstructor")
 class WisprKeyboardView(
@@ -27,11 +45,23 @@ class WisprKeyboardView(
 ) : LinearLayout(context, attrs) {
 
     interface Callbacks {
+        /** Quick tap on the mic — toggles a tap-style session. */
         fun onMicTapped()
-        fun onMicLongPressStart()
-        fun onMicLongPressEnd()
+        /**
+         * Finger has been on the mic past the hold threshold. Begin a
+         * push-to-talk session that lasts until [onMicHoldEnd].
+         */
+        fun onMicHoldStart()
+        /**
+         * Finger released after a hold. [commit] is false if the user dragged
+         * outside the mic before lifting — the session should be cancelled
+         * without committing any transcript.
+         */
+        fun onMicHoldEnd(commit: Boolean)
         fun onCancelTapped()
         fun onBackspace()
+        /** Repeat-delete back to the previous whitespace boundary. */
+        fun onBackspaceWord()
         fun onSpace()
         fun onEnter()
         fun onGlobe()
@@ -46,13 +76,16 @@ class WisprKeyboardView(
     private val statusLabel: TextView
     private val statusSubtitle: TextView
     private val micButton: View
-    private val micGlyph: TextView
+    private val micGlyph: ImageView
     private val levelMeter: View
+    private val levelHalo: View
     private val sideRow: LinearLayout
-    private val backspaceBtn: TextView
+    private val backspaceBtn: View
     private val spaceBtn: TextView
-    private val enterBtn: TextView
-    private val globeBtn: TextView
+    private val enterBtn: FrameLayout
+    private val enterIcon: ImageView
+    private val enterLabel: TextView
+    private val globeBtn: View
     private val cancelBtn: TextView
     private val devHud: TextView
 
@@ -60,6 +93,17 @@ class WisprKeyboardView(
     private val basePadRight = dp(12)
     private val basePadTop = dp(10)
     private val basePadBottom = dp(14)
+
+    // Tracks the mic oval's current color so we can crossfade smoothly between
+    // states (idle/active/disabled/alt) instead of hard-swapping.
+    private var currentMicColor: Int = COLOR_MIC_IDLE
+    private var micColorAnimator: ValueAnimator? = null
+
+    // Push-to-talk gesture state. Distinguishes a quick tap from a hold;
+    // tracks drag-away-to-cancel within a hold.
+    private var micPointerDown = false
+    private var micIsHolding = false
+    private var micHoldCancelled = false
 
     init {
         orientation = VERTICAL
@@ -113,22 +157,44 @@ class WisprKeyboardView(
                 setPadding(0, 0, 0, dp(8))
             }
 
-        // Mic
+        // Mic icon — real vector, tinted white.
         micGlyph =
-            TextView(context).apply {
-                text = "MIC"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                gravity = Gravity.CENTER
+            ImageView(context).apply {
+                setImageResource(R.drawable.ic_mic)
+                imageTintList = ColorStateList.valueOf(Color.WHITE)
+                scaleType = ImageView.ScaleType.FIT_CENTER
             }
+
+        // Inner level ring (existing).
         levelMeter =
             View(context).apply {
                 background =
                     GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
-                        setColor(0x335B6BFF)
+                        setColor(0x4D5B6BFF)
                     }
                 alpha = 0f
+            }
+
+        // Outer halo ring — bigger, much more transparent — extends past the
+        // mic oval for a softer aura. Sits behind everything in `micWrap`.
+        levelHalo =
+            View(context).apply {
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(0x1A5B6BFF)
+                    }
+                alpha = 0f
+            }
+
+        val holdRunnable =
+            Runnable {
+                if (!micPointerDown) return@Runnable
+                micIsHolding = true
+                micHoldCancelled = false
+                micButton.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                callbacks?.onMicHoldStart()
             }
 
         micButton =
@@ -136,52 +202,183 @@ class WisprKeyboardView(
                 background =
                     GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
-                        setColor(0xFF5B6BFF.toInt())
+                        setColor(COLOR_MIC_IDLE)
                     }
                 addView(
                     levelMeter,
-                    FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER),
+                    FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER),
                 )
                 addView(
                     micGlyph,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                    ).apply { gravity = Gravity.CENTER },
+                    FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER),
                 )
+                isClickable = true
+                contentDescription = "Dictation microphone"
+                // Accessibility fallback. Talkback triggers performClick(); our
+                // touch listener consumes direct-touch events so this never
+                // fires from a finger.
                 setOnClickListener {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     callbacks?.onMicTapped()
                 }
-                setOnLongClickListener {
-                    callbacks?.onMicLongPressStart()
-                    true
+                setOnTouchListener { v, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            micPointerDown = true
+                            micIsHolding = false
+                            micHoldCancelled = false
+                            v.isPressed = true
+                            postDelayed(holdRunnable, MIC_HOLD_THRESHOLD_MS)
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (micIsHolding) {
+                                val slop =
+                                    ViewConfiguration.get(context).scaledTouchSlop
+                                val inside =
+                                    ev.x >= -slop &&
+                                        ev.x <= v.width.toFloat() + slop &&
+                                        ev.y >= -slop &&
+                                        ev.y <= v.height.toFloat() + slop
+                                if (!inside && !micHoldCancelled) {
+                                    micHoldCancelled = true
+                                    micGlyph.alpha = 0.4f
+                                } else if (inside && micHoldCancelled) {
+                                    micHoldCancelled = false
+                                    micGlyph.alpha = 1f
+                                }
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            micPointerDown = false
+                            v.isPressed = false
+                            removeCallbacks(holdRunnable)
+                            if (micIsHolding) {
+                                micGlyph.alpha = 1f
+                                callbacks?.onMicHoldEnd(!micHoldCancelled)
+                            } else {
+                                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                callbacks?.onMicTapped()
+                            }
+                            micIsHolding = false
+                            micHoldCancelled = false
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            micPointerDown = false
+                            v.isPressed = false
+                            removeCallbacks(holdRunnable)
+                            if (micIsHolding) {
+                                micGlyph.alpha = 1f
+                                callbacks?.onMicHoldEnd(false)
+                            }
+                            micIsHolding = false
+                            micHoldCancelled = false
+                            true
+                        }
+                        else -> false
+                    }
                 }
+            }
+
+        // Wrap mic + halo in a non-clipping FrameLayout so the outer halo can
+        // visually exceed the 88dp button bounds.
+        val micWrap =
+            FrameLayout(context).apply {
+                clipChildren = false
+                clipToPadding = false
+                addView(
+                    levelHalo,
+                    FrameLayout.LayoutParams(dp(112), dp(112), Gravity.CENTER),
+                )
+                addView(
+                    micButton,
+                    FrameLayout.LayoutParams(dp(88), dp(88), Gravity.CENTER),
+                )
             }
 
         // Cancel button (only visible while listening/streaming)
         cancelBtn =
-            buildPillButton("Cancel", 0xFF1F2937.toInt(), 0xFFE5E7EB.toInt()) {
+            buildPillTextButton("Cancel", 0xFF1F2937.toInt(), 0xFFE5E7EB.toInt()) {
                 callbacks?.onCancelTapped()
             }
                 .apply { visibility = GONE }
 
         // Side row: globe / backspace / space / enter
         globeBtn =
-            buildPillButton("ABC", 0xFF1F2937.toInt(), 0xFFE5E7EB.toInt()) {
+            buildPillIconButton(
+                iconRes = R.drawable.ic_globe,
+                contentDesc = "Switch keyboard",
+                bg = 0xFF1F2937.toInt(),
+                tint = 0xFFE5E7EB.toInt(),
+            ) {
                 callbacks?.onGlobe()
             }
         backspaceBtn =
-            buildPillButton("⌫", 0xFF1F2937.toInt(), 0xFFE5E7EB.toInt()) {
+            buildPillIconButton(
+                iconRes = R.drawable.ic_backspace,
+                contentDesc = "Backspace",
+                bg = 0xFF1F2937.toInt(),
+                tint = 0xFFE5E7EB.toInt(),
+            ) {
+                // Accessibility / Talkback path. Direct-touch interactions are
+                // routed through the hold-repeat touch listener below.
                 callbacks?.onBackspace()
             }
+        attachHoldRepeat(
+            view = backspaceBtn,
+            onTap = { callbacks?.onBackspace() },
+            onRepeat = { callbacks?.onBackspace() },
+            onWordRepeat = { callbacks?.onBackspaceWord() },
+        )
         spaceBtn =
-            buildPillButton("space", 0xFF1F2937.toInt(), 0xFFE5E7EB.toInt()) {
+            buildPillTextButton("space", 0xFF1F2937.toInt(), 0xFFE5E7EB.toInt()) {
                 callbacks?.onSpace()
             }
+
+        // Enter button is a switcher: icon by default (no IME action advertised),
+        // text label ("Send", "Go", ...) when EditorInfoPolicy provides one.
+        enterIcon =
+            ImageView(context).apply {
+                setImageResource(R.drawable.ic_keyboard_return)
+                imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+        enterLabel =
+            TextView(context).apply {
+                text = ""
+                setTextColor(0xFFFFFFFF.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                gravity = Gravity.CENTER
+                visibility = GONE
+            }
         enterBtn =
-            buildPillButton("↵", 0xFF374151.toInt(), 0xFFFFFFFF.toInt()) {
-                callbacks?.onEnter()
+            FrameLayout(context).apply {
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                        setColor(0xFF374151.toInt())
+                    }
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                contentDescription = "Enter"
+                addView(
+                    enterIcon,
+                    FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER),
+                )
+                addView(
+                    enterLabel,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER,
+                    ),
+                )
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    callbacks?.onEnter()
+                }
             }
 
         sideRow =
@@ -206,22 +403,47 @@ class WisprKeyboardView(
         addView(statusLabel)
         addView(statusSubtitle)
         addView(
-            micButton,
-            LayoutParams(dp(88), dp(88)).apply {
+            micWrap,
+            LayoutParams(dp(112), dp(112)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(2)
-                bottomMargin = dp(6)
+                topMargin = dp(6)
+                bottomMargin = dp(10)
             },
         )
-        addView(cancelBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(8) })
+        addView(
+            cancelBtn,
+            LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            },
+        )
         addView(sideRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
         addView(devHud, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         render(State.IDLE)
     }
 
+    /**
+     * Override the status subtitle after a `render(...)` call. Useful for
+     * context-specific hints (e.g. push-to-talk's "Release to send"). The
+     * next `render(...)` will reset it back to the state's default.
+     */
+    fun setStatusSubtitle(text: String) {
+        statusSubtitle.text = text
+    }
+
     fun setEnterLabel(label: String) {
-        enterBtn.text = label
+        // Default state ("↵" or empty) shows the icon; any real action label
+        // ("Send", "Go", "Search", "Next", "Done") switches to text.
+        val isDefault = label.isEmpty() || label == "↵"
+        enterIcon.visibility = if (isDefault) VISIBLE else GONE
+        enterLabel.visibility = if (isDefault) GONE else VISIBLE
+        if (!isDefault) {
+            enterLabel.text = label
+            enterBtn.contentDescription = label
+        } else {
+            enterBtn.contentDescription = "Enter"
+        }
     }
 
     fun setDevHudVisible(visible: Boolean) {
@@ -233,12 +455,20 @@ class WisprKeyboardView(
     }
 
     fun setLevel(rms: Float) {
-        // Map RMS to a 0..1 scale, then expand alpha and very gently scale the halo.
-        val a = (rms * 1.6f).coerceIn(0f, 0.7f)
-        levelMeter.alpha = a
-        val scale = 1f + rms * 0.4f
-        levelMeter.scaleX = scale
-        levelMeter.scaleY = scale
+        // Inner ring: stronger response, brighter alpha.
+        val innerAlpha = (rms * 1.6f).coerceIn(0f, 0.7f)
+        levelMeter.alpha = innerAlpha
+        val innerScale = 1f + rms * 0.4f
+        levelMeter.scaleX = innerScale
+        levelMeter.scaleY = innerScale
+
+        // Outer halo: slower, softer — gives the meter a sense of depth without
+        // doubling the visual noise.
+        val outerAlpha = (rms * 1.1f).coerceIn(0f, 0.45f)
+        levelHalo.alpha = outerAlpha
+        val outerScale = 1f + rms * 0.18f
+        levelHalo.scaleX = outerScale
+        levelHalo.scaleY = outerScale
     }
 
     fun render(state: State, errorText: String? = null) {
@@ -302,18 +532,38 @@ class WisprKeyboardView(
 
     private fun setMicVisualEnabled(enabled: Boolean, active: Boolean = false, alt: Boolean = false) {
         micButton.isEnabled = enabled
-        val color =
+        val targetColor =
             when {
-                !enabled -> 0xFF3F4451.toInt()
-                alt -> 0xFFD97706.toInt()
-                active -> 0xFF22C55E.toInt()
-                else -> 0xFF5B6BFF.toInt()
+                !enabled && alt -> COLOR_MIC_ALT
+                !enabled -> COLOR_MIC_DISABLED
+                active -> COLOR_MIC_ACTIVE
+                else -> COLOR_MIC_IDLE
             }
-        (micButton.background as? GradientDrawable)?.setColor(color)
-        micGlyph.text = if (enabled) "MIC" else "—"
+        animateMicColor(targetColor)
+        micGlyph.setImageResource(
+            if (enabled) R.drawable.ic_mic else R.drawable.ic_mic_off,
+        )
     }
 
-    private fun buildPillButton(
+    private fun animateMicColor(targetColor: Int) {
+        if (targetColor == currentMicColor) return
+        micColorAnimator?.cancel()
+        val drawable = micButton.background as? GradientDrawable ?: return
+        val animator =
+            ValueAnimator.ofObject(ArgbEvaluator(), currentMicColor, targetColor).apply {
+                duration = 150L
+                interpolator = AccelerateDecelerateInterpolator()
+                addUpdateListener { va ->
+                    val c = va.animatedValue as Int
+                    drawable.setColor(c)
+                }
+            }
+        currentMicColor = targetColor
+        micColorAnimator = animator
+        animator.start()
+    }
+
+    private fun buildPillTextButton(
         label: String,
         bg: Int,
         fg: Int,
@@ -340,6 +590,103 @@ class WisprKeyboardView(
         return tv
     }
 
+    private fun buildPillIconButton(
+        @DrawableRes iconRes: Int,
+        contentDesc: String,
+        bg: Int,
+        tint: Int,
+        onClick: () -> Unit,
+    ): View {
+        val container =
+            FrameLayout(context).apply {
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                        setColor(bg)
+                    }
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                contentDescription = contentDesc
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onClick()
+                }
+            }
+        val icon =
+            ImageView(context).apply {
+                setImageResource(iconRes)
+                imageTintList = ColorStateList.valueOf(tint)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+        container.addView(
+            icon,
+            FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER),
+        )
+        return container
+    }
+
+    /**
+     * Wire a view so it behaves like the system default backspace: a quick
+     * tap fires `onTap` once; holding the finger repeats `onRepeat` every
+     * 50ms after a 400ms initial delay; after ~1.5s of repeats it accelerates
+     * to `onWordRepeat` every 120ms (word-delete). Cleanly cancels on
+     * release / pointer cancel.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachHoldRepeat(
+        view: View,
+        onTap: () -> Unit,
+        onRepeat: () -> Unit,
+        onWordRepeat: () -> Unit,
+    ) {
+        val state = HoldRepeatState()
+        val tick =
+            object : Runnable {
+                override fun run() {
+                    if (!state.down) return
+                    if (state.charsDeleted < BACKSPACE_CHAR_REPEATS_BEFORE_WORD) {
+                        onRepeat()
+                        state.charsDeleted++
+                        view.postDelayed(this, BACKSPACE_CHAR_INTERVAL_MS)
+                    } else {
+                        if (!state.hapticOnWord) {
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            state.hapticOnWord = true
+                        }
+                        onWordRepeat()
+                        view.postDelayed(this, BACKSPACE_WORD_INTERVAL_MS)
+                    }
+                }
+            }
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    state.down = true
+                    state.charsDeleted = 0
+                    state.hapticOnWord = false
+                    v.isPressed = true
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onTap()
+                    view.postDelayed(tick, BACKSPACE_INITIAL_DELAY_MS)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    state.down = false
+                    v.isPressed = false
+                    view.removeCallbacks(tick)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private class HoldRepeatState {
+        var down = false
+        var charsDeleted = 0
+        var hapticOnWord = false
+    }
+
     private fun lpRow(weight: Float): LayoutParams =
         LayoutParams(0, LayoutParams.MATCH_PARENT, weight).apply {
             marginStart = dp(4)
@@ -348,4 +695,20 @@ class WisprKeyboardView(
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val COLOR_MIC_IDLE = 0xFF5B6BFF.toInt()
+        private const val COLOR_MIC_ACTIVE = 0xFF22C55E.toInt()
+        private const val COLOR_MIC_ALT = 0xFFD97706.toInt()
+        private const val COLOR_MIC_DISABLED = 0xFF3F4451.toInt()
+        // Hold longer than this in ms to enter push-to-talk; shorter is a tap.
+        private const val MIC_HOLD_THRESHOLD_MS = 300L
+        // Backspace hold-repeat tuning. Matches the system default's feel:
+        // a brief pause after the initial tap, then char-delete at 20 cps,
+        // then accelerate to word-delete after ~1.5s of continuous hold.
+        private const val BACKSPACE_INITIAL_DELAY_MS = 400L
+        private const val BACKSPACE_CHAR_INTERVAL_MS = 50L
+        private const val BACKSPACE_CHAR_REPEATS_BEFORE_WORD = 30
+        private const val BACKSPACE_WORD_INTERVAL_MS = 120L
+    }
 }
