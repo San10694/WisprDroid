@@ -432,13 +432,31 @@ class WisprImeService : InputMethodService(), WisprKeyboardView.Callbacks {
         // (rotation, focus change race), we MUST still advance the state machine
         // out of FINALIZING — otherwise the keyboard hangs on "Finishing…".
         if (ic != null) {
-            ic.finishComposingText()
-            if (text.isNotEmpty()) {
-                // Append a trailing space if there's likely more dictation; users can backspace if not.
-                ic.commitText(if (capabilities.allowPunctuation) "$text " else text, 1)
-            }
-            if (Prefs.autoSendOnFinal(this) && capabilities.sendActionId == EditorInfo.IME_ACTION_SEND) {
-                ic.performEditorAction(EditorInfo.IME_ACTION_SEND)
+            // The last partial currently lives in the composing region. To
+            // commit the FINAL text we must REPLACE the composing region
+            // first, then close it — otherwise calling finishComposingText()
+            // (keeps the partial as-is in the editor) followed by
+            // commitText(text) appends the same text a second time and the
+            // user sees the transcript duplicated.
+            ic.beginBatchEdit()
+            try {
+                if (text.isNotEmpty()) {
+                    ic.setComposingText(text, 1)
+                    ic.finishComposingText()
+                    if (capabilities.allowPunctuation) {
+                        // Trailing space only — users can backspace if no more dictation.
+                        ic.commitText(" ", 1)
+                    }
+                } else {
+                    // Empty final (e.g. upstream soft-closed during finalize):
+                    // keep whatever partial was already shown.
+                    ic.finishComposingText()
+                }
+                if (Prefs.autoSendOnFinal(this) && capabilities.sendActionId == EditorInfo.IME_ACTION_SEND) {
+                    ic.performEditorAction(EditorInfo.IME_ACTION_SEND)
+                }
+            } finally {
+                ic.endBatchEdit()
             }
         } else {
             Log.w(TAG, "onFinal: currentInputConnection is null; skipping insertion")
