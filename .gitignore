@@ -31,11 +31,28 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
+server/.env
 
 # typescript
 *.tsbuildinfo
 
-# generated native folders
+# iOS native folder (not part of this Android-only submission)
 /ios
-/android
+
+# Android build outputs and machine-local files (the rest of android/ IS tracked)
+android/build/
+android/app/build/
+android/app/release/
+android/.gradle/
+android/.cxx/
+android/local.properties
+android/.idea/
+android/captures/
+android/app/.cxx/
+android/app/*.iml
+android/*.iml
+
+# Android keystores (don't commit signing keys; debug.keystore is auto-generated)
+android/app/debug.keystore

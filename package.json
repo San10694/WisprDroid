@@ -1,18 +1,31 @@
 {
-  "name": "sample-expo-app",
-  "version": "1.0.0",
-  "main": "index.js",
+  "name": "wisprdroid",
+  "version": "0.1.0",
+  "main": "index.ts",
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
-    "web": "expo start --web"
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "typecheck": "tsc --noEmit",
+    "adb:reverse": "adb reverse tcp:8787 tcp:8787",
+    "adb:enable-ime": "adb shell ime enable com.anonymous.sampleexpoapp/.wispr.WisprImeService && adb shell ime set com.anonymous.sampleexpoapp/.wispr.WisprImeService",
+    "adb:grant-mic": "adb shell pm grant com.anonymous.sampleexpoapp android.permission.RECORD_AUDIO",
+    "adb:logs": "adb logcat -s wispr.ime wispr.ws wispr.audio wispr.metrics"
   },
   "dependencies": {
+    "@react-native-async-storage/async-storage": "^3.1.0",
+    "@react-navigation/native": "^7.2.5",
+    "@react-navigation/native-stack": "^7.16.0",
+    "@types/react": "^19.2.15",
+    "@types/react-native": "^0.72.8",
     "expo": "~54.0.33",
     "expo-status-bar": "~3.0.9",
     "react": "19.1.0",
-    "react-native": "0.81.5"
+    "react-native": "0.81.5",
+    "react-native-safe-area-context": "^5.8.0",
+    "react-native-screens": "^4.25.2",
+    "typescript": "^5.9.3"
   },
   "private": true
 }
